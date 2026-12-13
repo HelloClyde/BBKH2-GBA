@@ -1,4 +1,5 @@
 #include "device.h"
+#include "diagnostics.h"
 
 /* Translate the H2 keyboard snapshot to one event per transition.
  * Enter and Escape each have only one identity on the H2. */
@@ -61,19 +62,34 @@ uint32_t h1_raw_tick_80hz(void)
 }
 
 static int precise;
-static uint32_t origin;
+static uint32_t last_ms, last_gui;
 void h1_timer_start(void)
 {
     precise=h2_frame_clock_start()==0;
-    origin=h2_gui()->get_tick_count();
+    last_ms=0;
+    last_gui=h2_gui()->get_tick_count();
 }
 uint32_t h1_timer_read_ms(void)
 {
+    uint32_t gui=h2_gui()->get_tick_count();
     uint64_t ticks;
-    if (precise && !h2_frame_clock_read(&ticks))
-        return (uint32_t)((ticks*1000)/H2_FRAME_CLOCK_HZ);
-    precise=0;
-    return h2_gui()->get_tick_count()-origin;
+    if (precise) {
+        int failed=h2_frame_clock_read(&ticks);
+        if (!failed) {
+            uint32_t ms=(uint32_t)((ticks*1000)/H2_FRAME_CLOCK_HZ);
+            if (ms!=last_ms) {
+                last_ms=ms;
+                last_gui=gui;
+            }
+            /* TCU5 can report success yet keep returning the same count. */
+            if (gui-last_gui<100u) return ms;
+        }
+        precise=0;
+        h2_frame_clock_stop();
+        h1_diag("TIMER_FALLBACK reason=%s",failed?"read":"stalled");
+    }
+    /* Anchor the fallback at the last good sample, including across wrap. */
+    return last_ms+(gui-last_gui);
 }
 void h1_timer_stop(void)
 {

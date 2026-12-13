@@ -20,6 +20,7 @@ p.add_argument("--format", choices=["gba","gb","gbc"])
 p.add_argument("--paged", action="store_true",help="Exercise a 4 MiB GBA image larger than the ROM cache")
 p.add_argument("--sd",action="store_true",help="Use a Chinese SD folder")
 p.add_argument("--cancel",action="store_true",help="Cancel the native file dialog before starting a core")
+p.add_argument("--stalled-clock",action="store_true",help="Keep TCU5 stationary while the GUI clock advances")
 args = p.parse_args()
 if sum([args.sd,args.paged,args.cancel])>1:
     p.error("Run SD, cancellation and 4 MiB cases separately")
@@ -32,6 +33,8 @@ from verify import END, STACK, ARGUMENTS
 data = (root/"dist/H2GBA.bda").read_bytes()
 payload = read_payload(data)
 out = root/("build/cancel" if args.cancel else "build/sd-check" if args.sd else "build/paged" if args.paged else "build/firmware")
+if args.stalled_clock:
+    out=out.with_name(out.name+"-stalled")
 out.mkdir(exist_ok=True)
 with (root/"build/release/H2GBA.elf").open("rb") as f:
     symbols = {s.name:s["st_value"] for s in ELFFile(f).get_section_by_name(".symtab").iter_symbols()}
@@ -227,7 +230,12 @@ class Machine(SdkMachine):
                 assert actual==samples[self.frames][2:], (self.frames,actual,samples[self.frames])
                 observed.add(self.frames)
             self.ticks+=160
-            hw.clock_at(self.ticks)
+            # RTC and system time continue across pause. TCU5 restarts
+            # from the value written by the SDK, not from absolute time.
+            self.word(hw.RTC_SECONDS,hw.RTC_EPOCH+self.ticks//8192)
+            if not args.stalled_clock and self.word(hw.TCU+0x10)&hw.TCU5:
+                count=self.word(hw.TCU+0x98)&0xffff
+                self.write(hw.TCU+0x98,struct.pack("<H",(count+160)&0xffff))
             self.word(self.profile["tick_counter"],self.ticks*1000//8192)
         self.loading=False
         def loading(*_):
@@ -279,7 +287,25 @@ class Machine(SdkMachine):
             self.menu=1
             self.buttons()
         self.hw=hw
+        # Unicorn executes freshly written instructions even if the real CPU
+        # would still see old ones. Check the entire permanent JIT prefix,
+        # including memory handlers generated before the BIOS entry point.
+        synced=[]
+        def code_sync(buffer,offset,length,*_):
+            if not self.frames:
+                assert self.word(buffer)==self.word(symbols["rom_translation_cache"])
+                assert offset+length<=self.word(buffer+4)
+                synced.append((offset,offset+length))
+        if fmt=="gba":
+            self.extra_hook(symbols["h2_code_sync"],code_sync)
         def frame(*_):
+            if not self.frames and fmt=="gba":
+                watermark=self.word(symbols["rom_cache_watermark"])
+                end=0
+                for start,stop in sorted(synced):
+                    if start<=end:
+                        end=max(end,stop)
+                assert 0<watermark<=end, ("JIT prefix not synchronized",watermark,synced)
             if self.word(hw.DMA_CONTROL)&1:
                 self.audio_irqs+=1
                 self.signal |= any(self.read(self.word(hw.DMA_SOURCE),128))
@@ -376,6 +402,11 @@ def test(soc,fmt,images,previous):
             global_data=fs.readbytes("/GBA/controls.cfg.s1" if previous else "/GBA/controls.cfg.s0")
             assert int.from_bytes(global_data[28:],"little")==int(bool(previous))
         assert "INPUT_MODE source=H2_ADC buttons=H2_GPIO" in log
+        assert log.count("FIRST_VIDEO frame=")==1
+        assert "TIMER_FALLBACK reason=read" not in log
+        assert ("TIMER_FALLBACK reason=stalled" in log)==args.stalled_clock
+        if args.stalled_clock and fmt=="gba":
+            assert log.index("TIMER_FALLBACK")<log.index("FIRST_VIDEO")
         assert "CONFIG_LOAD status=0 enabled=1 scale=0 skip=1" in log
         assert f"PAD_GLOBAL load={int(bool(previous))} right={int(not previous)}" in log
         assert "ROM_SELECT_BEGIN dir=B:\\GBA" in log

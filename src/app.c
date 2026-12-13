@@ -131,6 +131,7 @@ static void video_impl(const void *data, unsigned w, unsigned h, size_t pitch)
     input.scale_changed=0;
     if (trace) h1_diag("VIDEO_SCALE_END");
     if (h2_present_full()) ++video_errors;
+    if (!videos) h1_diag("FIRST_VIDEO frame=%u errors=%u",total_frames+1,video_errors);
     ++videos;
 }
 static void video(const void *data, unsigned w, unsigned h, size_t pitch)
@@ -350,8 +351,16 @@ int h1_app_main(void)
                 /* Bounded comparisons measure the core without waiting. */
             } else {
                 gba_audio_flush();
+                /* Bound the wait even if both hardware and GUI clocks stop. */
+                unsigned polls=0;
                 while ((uint32_t)(h1_timer_read_ms() - start) < frames * 16743u / 1000u &&
-                       !input.exit_requested && !input.menu_requested && !input.pause_requested) poll();
+                       !input.exit_requested && !input.menu_requested && !input.pause_requested) {
+                    if (++polls>4096u) {
+                        start=now; frames=0;
+                        break;
+                    }
+                    poll();
+                }
             }
             h1_profile_pop();profile_waiting=0;h1_profile_pop();
             h1_profile_frame(profile_core,videos-profile_videos);

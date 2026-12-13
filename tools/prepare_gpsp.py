@@ -85,6 +85,13 @@ def prepare(source: Path, output: Path, jit=True):
             '    __builtin___clear_cache(baseaddr, endptr);',
             '    extern void h1_jit_cache_sync(void *, void *);\n'
             '    h1_jit_cache_sync(baseaddr, endptr);')
+    # init_emitter writes the MIPS memory handlers below the watermark.
+    # Keep the sync cursor at the cache base set by init_dynarec_caches,
+    # so the first BIOS translation publishes the handlers as well.
+    replace('cpu_threaded.c',
+            '  last_rom_translation_ptr = rom_translation_ptr;\n'
+            '  bios_swi_entrypoint = block_lookup_address_arm(0x8);',
+            '  bios_swi_entrypoint = block_lookup_address_arm(0x8);')
     replace('libretro/libretro.c',
             '   ram_translation_cache = &rom_translation_cache[ROM_TRANSLATION_CACHE_SIZE];',
             '   ram_translation_cache = rom_translation_cache ?\n'
